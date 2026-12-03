@@ -1,4 +1,4 @@
-interval
+interval==1.0.0
 matplotlib
 networkx
 psutil

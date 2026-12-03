@@ -1,159 +1,154 @@
+from bisect import bisect_left
+from collections import Counter, defaultdict
+
 import pysam
 from interval import Interval
-import time
 
-#samfile = pysam.AlignmentFile('../SRR8236758.sorted.rmdup.mapq20.bam','rb')
-#f_bkline = open(sys.argv[1],'r')
-#interval=int(sys.argv[2])
-#bklines = f_bkline.readlines()
 
-#s_chr = sys.argv[1]
-#give_site = int(sys.argv[2])
-#interval = int(sys.argv[3])
+class BedBlacklist:
+    """An interval lookup for 0-based, half-open BED coordinates."""
+
+    def __init__(self, path):
+        spans = defaultdict(list)
+        with open(path) as bed:
+            for number, line in enumerate(bed, 1):
+                fields = line.strip().split()
+                if not fields or fields[0].startswith('#') or fields[0] in ('track', 'browser'):
+                    continue
+                try:
+                    chrom, left, right = fields[:3]
+                    left, right = int(left), int(right)
+                    if left < 0 or right <= left:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f'{path}:{number}: expected a valid BED interval') from None
+                spans[chrom].append((left, right))
+
+        self.spans = {}
+        for chrom, regions in spans.items():
+            starts, max_ends = [], []
+            for start, end in sorted(regions):
+                starts.append(start)
+                max_ends.append(max(end, max_ends[-1]) if max_ends else end)
+            self.spans[chrom] = starts, max_ends
+
+    def matches(self, references):
+        return not self.spans or any(chrom in self.spans for chrom in references)
+
+    def overlaps(self, chrom, start, end):
+        starts, max_ends = self.spans.get(chrom, ((), ()))
+        index = bisect_left(starts, end) - 1
+        return end > start and index >= 0 and max_ends[index] > start
+
+
 class find_amp:
-	def __init__(self,bam,discbk,interval,cov):
-		self.cov = cov
-		print(cov)
-		self.discbk = discbk
-		self.interval = interval
-		self.bam = bam
-		self.samfile = pysam.AlignmentFile(bam,'rb')
-		self.chrom_dir = {}
-		for ref in self.samfile.references:
-			self.chrom_dir[ref] = []
-			self.chrom_dir[ref].append(Interval(0, 0))
+    def __init__(self, bam, discbk, interval, cov, blacklist=None):
+        self.cov = cov
+        self.discbk = discbk
+        self.interval = interval
+        self.bam = bam
+        self.blacklist = blacklist
+        self.chrom_dir = defaultdict(list)
 
-#Calculates the sequencing depth of the specified length region to the left of the locus, the default length is interval
-	def interval_cov(self,samfile_name,chr_n,site,interval_size=None):
-		reads=0
-		interval_size = interval_size or self.interval
-		llimit = max(0, site-interval_size)
-		window_size = site - llimit
-		if window_size <= 0:
-			return 0
-	#	print(chr_n,samfile_name.get_reference_length(chr_n),llimit,site)
-		for i,k in enumerate(samfile_name.count_coverage(chr_n,llimit,site)):
-			reads=reads+sum(k)
-		return(reads/window_size)
+    def interval_cov(self, samfile_name, chr_n, site, interval_size=None):
+        interval_size = interval_size or self.interval
+        site = min(site, samfile_name.get_reference_length(chr_n))
+        left = max(0, site - interval_size)
+        if left >= site:
+            return 0
+        return sum(map(sum, samfile_name.count_coverage(chr_n, left, site))) / (site - left)
 
-	#As above, calculate the sequencing depth of the right-hand region
-	def interval_cov1(self,samfile_name,chr_n,site,interval_size=None):
-		reads=0
-		interval_size = interval_size or self.interval
+    def interval_cov1(self, samfile_name, chr_n, site, interval_size=None):
+        interval_size = interval_size or self.interval
+        site = max(0, site)
+        right = min(site + interval_size, samfile_name.get_reference_length(chr_n))
+        if site >= right:
+            return 0
+        return sum(map(sum, samfile_name.count_coverage(chr_n, site, right))) / (right - site)
 
-		rsite = min(site+interval_size, samfile_name.get_reference_length(chr_n))
-		#print(chr_n,samfile_name.get_reference_length(chr_n),site)
-		window_size = rsite - site
-		if window_size <= 0:
-			return 0
-	#	print(chr_n, samfile_name.get_reference_length(chr_n),site,end_site)
-		for i,k in enumerate(samfile_name.count_coverage(chr_n,site,rsite)):
-			reads=reads+sum(k)
-		return(reads/window_size)
+    def find_amplicon(self, sam, start_c, start_s, cov_t=5):
+        length = sam.get_reference_length(start_c)
+        window = self.interval
+        left = right = max(0, min(start_s, length))
+        while left > 0 and (
+            self.interval_cov(sam, start_c, left) > self.cov
+            or self.interval_cov(sam, start_c, left, 10 * window) > self.cov
+        ):
+            left = max(0, left - window)
+        while right < length and (
+            self.interval_cov1(sam, start_c, right) > self.cov
+            or self.interval_cov1(sam, start_c, right, 10 * window) > self.cov
+        ):
+            right = min(length, right + window)
+        return left, right
 
-	#Finding contiguous regions with sequencing depth
-	def find_amplicon(self,sam,start_c,start_s,cov_t=5):
-		interval=self.interval
-		cov_t = self.cov
-		l_site = start_s
-		if l_site >= sam.get_reference_length(start_c):
-			l_site = sam.get_reference_length(start_c) - 1
+    def isinchrom_dir(self, chr, pos):
+        for region in self.chrom_dir[chr]:
+            if pos in region:
+                return True, region
+        return False, None
 
-		# Continuous area on the left. This must run for ordinary in-range
-		# breakpoints too, not only for coordinates beyond the contig.
-		while self.interval_cov(sam,start_c,l_site)>cov_t or self.interval_cov(sam,start_c,l_site,interval_size=10*interval)>cov_t:
-			l_site=l_site-interval
-			if l_site <= 0:
-				break
-		r_site = start_s
-		#Continuous area on the right
-		while self.interval_cov1(sam,start_c,r_site)>cov_t or self.interval_cov1(sam,start_c,r_site,interval_size=10*interval)>cov_t:
-			r_site = r_site+interval
-			if r_site >= sam.get_reference_length(start_c):
-				break
-	#Return to left endpoint and right endpoint
-		return(l_site,r_site)
+    def region_at(self, bam, chrom, site):
+        found, region = self.isinchrom_dir(chrom, site)
+        if not found:
+            region = Interval(*self.find_amplicon(bam, chrom, site))
+            self.chrom_dir[chrom].append(region)
+        return region.lower_bound, region.upper_bound
 
-	#Determine if the breakpoint is in the detected amplification
-	def isinchrom_dir(self,chr,pos):
-		chrom_dir = self.chrom_dir
-		for line in chrom_dir[chr]:
-			if pos in line:
-	#If the amplification region is known, the Boolean value True and the amplification region information are returned.
-				return (True,line)
+    def process_coverage(self, bam=None, support_reads=5):
+        outfile = self.discbk + '.amplicon'
+        counts = Counter()
+        self.chrom_dir.clear()
+        with pysam.AlignmentFile(self.bam, 'rb', require_index=True) as alignment, \
+                open(self.discbk) as breakpoints, open(outfile, 'w') as output:
+            references = set(alignment.references)
+            for line in breakpoints:
+                counts['input'] += 1
+                fields = line.split('\t')
+                left_chr, right_chr = fields[0], fields[2]
+                if any(chrom not in references or 'chrUn' in chrom or 'random' in chrom
+                       for chrom in (left_chr, right_chr)):
+                    counts['unsupported contig'] += 1
+                    continue
+                if int(fields[4]) < support_reads:
+                    counts['low support'] += 1
+                    continue
 
-		return (False,line)
+                # Discordant windows use 1-based read starts; coverage uses 0-based positions.
+                left_site = self.breakpoint_midpoint(fields[1])
+                right_site = self.breakpoint_midpoint(fields[3])
+                if not (0 <= left_site < alignment.get_reference_length(left_chr)
+                        and 0 <= right_site < alignment.get_reference_length(right_chr)):
+                    counts['out of bounds'] += 1
+                    continue
+                first_left, first_right = self.region_at(alignment, left_chr, left_site)
+                second_left, second_right = self.region_at(alignment, right_chr, right_site)
+                first_length = first_right - first_left
+                second_length = second_right - second_left
+                if min(first_length, second_length) <= 2000:
+                    counts['short region'] += 1
+                    continue
+                if self.blacklist and (
+                    self.blacklist.overlaps(left_chr, first_left, first_right)
+                    or self.blacklist.overlaps(right_chr, second_left, second_right)
+                ):
+                    counts['blacklist overlap'] += 1
+                    continue
 
-	#Main functions, traversing breakpoint files for processing
-	def process_coverage(self,bam=None,support_reads=5):
-		bk_file = self.discbk
-		chrom_dir = self.chrom_dir
-		bam = self.bam
-		samfile = self.samfile
-		s_t = time.time()
-		f_bkline = open(bk_file,'r')
-		#Create a results file
-		outfile_n = bk_file+'.amplicon'
-		f_out = open(outfile_n,'w')
-		#count3 counts how many rows have been read
-		count3 = 0
-		for line in f_bkline:
-			count3 = count3 + 1
-			if count3%1000 == 0:
-				print(count3)
-				print(time.time()-s_t)
-			#Removal of breakpoint pairs that match to uncertain chromosomes
-			if 'chrUn' in line or 'random' in line:
-				continue
+                output.write(
+                    f'first_bk_interval\t{first_left}\t{first_right}\tfirst_len\t{first_length}\t'
+                    f'second_bk_interval\t{second_left}\t{second_right}\tsecond_len\t{second_length}\t'
+                    + line
+                )
+                counts['retained'] += 1
 
-			bkline_list = line.split('\t')
+        labels = ('input', 'unsupported contig', 'low support', 'out of bounds',
+                  'short region', 'blacklist overlap', 'retained')
+        print('Breakpoint coverage filters: '
+              + ', '.join(f'{label}={counts[label]}' for label in labels), flush=True)
+        return outfile
 
-			#Less than 5 breakpoint pairs with reads support do not
-			if int(bkline_list[4]) < support_reads:
-				continue
-
-			#Read the chromosomes located at both ends of the breakpoint pair
-			s_chr = bkline_list[0]
-			e_chr = bkline_list[2]
-
-			#Read the interval between the ends of the breakpoint pair, temporarily using the midpoint of the interval to indicate the endpoint position
-			start_site = int((int(bkline_list[1].strip('[').strip(']').split('.')[-1])+int(bkline_list[1].strip('[').strip(']').split('.')[0])+1)/2)
-			end_site = int((int(bkline_list[3].strip('[').strip(']').split('.')[-1])+int(bkline_list[3].strip('[').strip(']').split('.')[0])+1)/2)
-
-			#Do not have endpoints with coordinates less than 0
-			if start_site <= 0 or end_site <= 0:
-				continue
-
-			#Call the isinchrom_dir function to determine if the left end is in the collected amplification region
-			if self.isinchrom_dir(s_chr,start_site)[0]:
-				#If in a known amplification region, take out the region location
-				first_l,first_r = self.isinchrom_dir(s_chr,start_site)[1].lower_bound,self.isinchrom_dir(s_chr,start_site)[1].upper_bound
-
-			else:
-				#If not, call find_amplicon to search for the augmented region starting with the endpoint and add this region to the augmented region dictionary
-
-				first_l,first_r = self.find_amplicon(samfile,s_chr,start_site)
-				chrom_dir[s_chr].append(Interval(first_l,first_r))
-
-			#As above, determine the right endpoint
-			if self.isinchrom_dir(e_chr,end_site)[0]:
-				second_l,second_r = self.isinchrom_dir(e_chr,end_site)[1].lower_bound,self.isinchrom_dir(e_chr,end_site)[1].upper_bound
-			else:
-				second_l,second_r = self.find_amplicon(samfile,e_chr,end_site)
-				chrom_dir[e_chr].append(Interval(second_l,second_r))
-
-			#Left and right endpoints are only retained if they lie in an interval greater than a certain size
-			if (first_r - first_l) > 2000 and (second_r - second_l)>2000:
-				out_line = 'first_bk_interval'+'\t'+str(first_l)+'\t'+str(first_r)+'\t'+'first_len'+'\t'+str(first_r - first_l)+'\t''second_bk_interval'+'\t'+str(second_l)+'\t'+str(second_r)+'\t'+'second_len'+'\t'+str(second_r - second_l)+'\t'+line
-				f_out.write(out_line)
-
-
-		f_bkline.close()
-		f_out.close()
-		return(outfile_n)
-
-#fina_amp('COLO320HSR_rep2_atac_possorted_bam.bam',interval=1000).process_coverage()
-##print(find_amplicon(samfile,s_chr,start_site))
-	#	print(find_amplicon(samfile,s_chr,start_site)[1]-find_amplicon(samfile,s_chr,start_site)[0])
-	#	print(find_amplicon(samfile,e_chr,end_site))
-	#	print(find_amplicon(samfile,e_chr,end_site)[1]-find_amplicon(samfile,e_chr,end_site)[0])
+    @staticmethod
+    def breakpoint_midpoint(window):
+        bounds = window.strip().strip('[]').split('..')
+        return (int(bounds[0]) + int(bounds[-1]) + 1) // 2 - 1

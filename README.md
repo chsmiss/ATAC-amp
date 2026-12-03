@@ -31,7 +31,6 @@ candidate amplified regions and connects those regions into graphs.
 ## Requirements
 
 - Python 3.7 or later
-- [samtools](https://www.htslib.org/) available on `PATH`
 - A coordinate-sorted BAM file and its index
 - A GTF annotation whose chromosome naming convention matches the BAM
 
@@ -45,14 +44,14 @@ git clone https://github.com/chsmiss/ATAC-amp.git
 cd ATAC-amp
 
 # Create an isolated environment (recommended)
-conda create -n atacamp python=3.9 samtools -c conda-forge -c bioconda
+conda env create -f environment.yml
 conda activate atacamp
-
-# Install Python dependencies
-python -m pip install -r requirements.txt
 ```
 
-Confirm that the command-line interface is available:
+If you already have a Python environment, install with
+`python -m pip install -r requirements.txt`. This pins `interval==1.0.0`,
+which provides the `interval.Interval` class. Confirm that the command-line
+interface is available.
 
 ```bash
 python AtacAmp.py --help
@@ -78,7 +77,7 @@ python AtacAmp.py --bam INPUT.bam --gtf ANNOTATION.gtf \
 
 | Option | Default | Description |
 | --- | ---: | --- |
-| `--bam` | required | Input SAM/BAM file. |
+| `--bam` | required | Coordinate-sorted, indexed input BAM. |
 | `--gtf` | required | Gene annotation in GTF format. |
 | `--type {bulk,sc}` | required | Library type. |
 | `--mode {0,1}` | required | `0`: detect breakpoints from the BAM; `1`: reuse `--discbk`. |
@@ -86,8 +85,9 @@ python AtacAmp.py --bam INPUT.bam --gtf ANNOTATION.gtf \
 | `--name`, `-n` | BAM basename | Output prefix. |
 | `--isize_value`, `-i` | `1000` | Insert-size threshold for discordant read pairs. |
 | `--interval_size`, `-s` | `1000` | Window size used for breakpoint-nearby coverage. |
-| `--mapq`, `-q` | `0` | Minimum read mapping quality. |
-| `--threads` | `1` | Worker process count. |
+| `--mapq`, `-q` | `0` | Minimum mapping quality for split and discordant read extraction in mode 0. |
+| `--threads` | `1` | Worker process count for genome-wide depth. |
+| `--blacklist` | — | Optional BED file in the same assembly and chromosome naming as the BAM. A breakpoint pair is excluded if either candidate region overlaps a BED interval. |
 
 ### Bulk ATAC-seq example
 
@@ -106,9 +106,11 @@ python AtacAmp.py \
 
 ### Single-cell ATAC-seq example
 
-Use the same command with `--type sc`. Reads must contain cell barcode (`CB`)
-tags. A representative result file is available at
-[`examples/Example_scATAC.result`](examples/Example_scATAC.result).
+Use the same command with `--type sc`. For Cell Ranger ARC, use the ATAC
+alignment BAM (`atac_possorted_bam.bam`) and its index. The report annotates
+supporting reads that carry corrected cell barcode (`CB`) tags and logs how
+many supporting read names had those tags. A representative report is available
+in [`examples/Example_scATAC.result`](examples/Example_scATAC.result).
 
 ### Reusing breakpoint calls
 
@@ -122,14 +124,43 @@ python AtacAmp.py \
   --name sample_rerun
 ```
 
-Run ATACAmp from the repository root because the entry-point coordinates the
-internal analysis scripts. Output files are written to the current directory.
+In single-cell mode, reused read names are looked up in the input BAM. Use the
+same input sample and read names used to generate the breakpoint file.
+The output prefix may include an existing directory.
 
 ## Outputs
 
 ATACAmp creates intermediate BAM, breakpoint, interval, and amplicon files in
 addition to the final `<name>.result` report. The final report describes linked,
 co-amplified regions and their annotations.
+
+Each component reports its segment IDs, supporting alignment count, and the sum
+of its segment lengths, followed by the segments and overlapping transcript
+annotations. Single-cell reports then list the distinct barcodes with supporting
+alignments. If the longest-cycle search exhausts its budget, the report labels
+the best cycle found as `approximate max cycle`. Alignment counts and barcodes
+measure support in this assay. They cannot establish ecDNA copy number.
+Components are written in descending order of supporting alignments. On sparse
+ATAC data the genome-wide depth can be very low, so the report may include a
+long tail of weakly supported components; rank or filter by the supporting
+alignment count rather than treating every listed component as equally credible.
+
+The coverage threshold is the average BAM pileup depth over all reference bases
+in the BAM header, including uncovered bases. The log reports the number of
+discordant breakpoint pairs and how many failed the support, interval length, or
+optional blacklist filters. Both candidate regions must exceed 2 kb and a
+breakpoint pair must have at least five supporting alignments. The `.disc_bk`,
+`.disc_bk.amplicon`, `.bkline_interval`, and `.bkline_dif_interval` files show
+the evidence at each of those stages. The `.split_bk` diagnostic uses 0-based
+reference boundaries. Candidate regions are built from discordant read pairs.
+
+`.bkline_dif_interval` normally holds breakpoints that link two distinct
+candidate regions. When both ends of a breakpoint merge into the same region (a
+single focal, circular amplicon), that region is kept as a self-loop so a lone
+amplification is still reported instead of producing an empty graph. An empty
+report therefore means that no candidate region survived the filters, not that
+all breakpoints stayed within one region. Regions already joined by a
+cross-region link are not double-counted through self-loops.
 
 ### Example report
 
@@ -161,7 +192,8 @@ ATAC-amp/
 
 ## Testing
 
-The coverage-window tests do not require native bioinformatics dependencies:
+The coverage-window tests can run without native bioinformatics dependencies.
+Install the requirements to also run the end-to-end BAM regression tests.
 
 ```bash
 python -m unittest discover -s tests -v
