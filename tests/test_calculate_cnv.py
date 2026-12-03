@@ -3,6 +3,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 class FakeInterval:
@@ -15,15 +16,14 @@ class FakeInterval:
 
 
 # The coverage logic can be tested without installing the native pysam dependency.
-sys.modules.setdefault("pysam", types.ModuleType("pysam"))
 interval_module = types.ModuleType("interval")
 interval_module.Interval = FakeInterval
-sys.modules.setdefault("interval", interval_module)
 spec = importlib.util.spec_from_file_location(
     "calculate_cnv", Path(__file__).parents[1] / "atacamp" / "cnv.py"
 )
 calculate_cnv = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(calculate_cnv)
+with patch.dict(sys.modules, {"pysam": types.ModuleType("pysam"), "interval": interval_module}):
+    spec.loader.exec_module(calculate_cnv)
 
 
 class FakeAlignment:

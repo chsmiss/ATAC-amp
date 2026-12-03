@@ -1,216 +1,130 @@
 import argparse
+from collections import Counter
 import pysam
 import time
-#import multiprocessing
 import psutil
 import os
 import sys
 import re
-#import concurrent.futures
 import interval
 from atacamp import cnv
 import subprocess
 from multiprocessing import Pool
 from pathlib import Path
 
-parser = argparse.ArgumentParser(description='use atac data find ecdna')
-parser.add_argument('--bam',type=str,dest='bam',action='store',required=True,help = 'input the bam file')
-parser.add_argument('--name','-n',type=str,dest='name',action='store',help = 'prefix of output files ')
-parser.add_argument('--isize_value','-i',type=int,dest='isize',action='store',default=1000,help = 'judge a pair of reads whether is discordant (default: 1000)')
-parser.add_argument('--interval_size','-s',type=int,dest='interval',
-                    action='store',default=1000,help = 'size of interval when compute breakpoint nearby coverage (default: 1000)')
-parser.add_argument('--mapq','-q',type=int,dest='maqp',action='store',default=0,help = 'reads mapq threshold (default: 0)')
-parser.add_argument('--mode','-m',type=int,dest='mode',action='store',choices=[0, 1],required=True,help = 'choose the analysis mode,0/1')
-parser.add_argument('--discbk','-d',type=str,dest='discbk',action='store',help = 'if you choose mode 1,you need to input discbk file')
-parser.add_argument('--type',type=str,dest='lib',action='store',choices=['sc', 'bulk'],required=True,help = 'choose library:sc/bulk')
-parser.add_argument('--gtf',type=str,dest='gtf',action='store',required=True,help = 'gtf file')
-parser.add_argument('--threads',type=int,dest='threads',action='store',default=1,help = 'threads (default: 1)')
-args = parser.parse_args()
-
-if args.name is None:
-    args.name = Path(args.bam).with_suffix('').name
-if args.threads < 1:
-    parser.error('--threads must be at least 1')
-if args.mode == 1 and not args.discbk:
-    parser.error('--discbk is required in mode 1')
-
-f_input_bam = args.bam
-isize_value = args.isize
-f_prefix = args.name
-extent_interval_size = args.interval
+def parse_args():
+    parser = argparse.ArgumentParser(description='use atac data find ecdna')
+    parser.add_argument('--bam',type=str,dest='bam',action='store',required=True,help = 'input the bam file')
+    parser.add_argument('--name','-n',type=str,dest='name',action='store',help = 'prefix of output files ')
+    parser.add_argument('--isize_value','-i',type=int,dest='isize',action='store',default=1000,help = 'judge a pair of reads whether is discordant (default: 1000)')
+    parser.add_argument('--interval_size','-s',type=int,dest='interval',
+                        action='store',default=1000,help = 'size of interval when compute breakpoint nearby coverage (default: 1000)')
+    parser.add_argument('--mapq','-q',type=int,dest='mapq',action='store',default=0,help = 'reads mapq threshold (default: 0)')
+    parser.add_argument('--mode','-m',type=int,dest='mode',action='store',choices=[0, 1],required=True,help = 'choose the analysis mode,0/1')
+    parser.add_argument('--discbk','-d',type=str,dest='discbk',action='store',help = 'if you choose mode 1,you need to input discbk file')
+    parser.add_argument('--type',type=str,dest='lib',action='store',choices=['sc', 'bulk'],required=True,help = 'choose library:sc/bulk')
+    parser.add_argument('--gtf',type=str,dest='gtf',action='store',required=True,help = 'gtf file')
+    parser.add_argument('--threads',type=int,dest='threads',action='store',default=1,help = 'coverage worker processes (default: 1)')
+    parser.add_argument('--blacklist', help='BED file of regions to exclude from candidate amplicons')
+    args = parser.parse_args()
+    if args.name is None:
+        args.name = Path(args.bam).with_suffix('').name
+    if args.threads < 1:
+        parser.error('--threads must be at least 1')
+    if args.interval < 1:
+        parser.error('--interval_size must be at least 1')
+    if args.mode == 1 and not args.discbk:
+        parser.error('--discbk is required in mode 1')
+    return args
 
 
 def calculate_average_depth_for_contig(args):
     bam_file, contig = args
-    bam = pysam.AlignmentFile(bam_file, "rb")
-    total_depth = 0
-    total_positions = 0
-    for pileup_column in bam.pileup(contig):
-        total_depth += pileup_column.n
-        total_positions += 1
-    bam.close()
-    return total_depth, total_positions
+    with pysam.AlignmentFile(bam_file, 'rb') as bam:
+        return sum(column.nsegments for column in bam.pileup(contig))
+
 
 def calculate_average_depth(bam_file, num_threads=1):
-    bam = pysam.AlignmentFile(bam_file, "rb")
-    contigs = bam.references
-    bam.close()
-    with Pool(num_threads) as pool:
-        results = pool.map(calculate_average_depth_for_contig, [(bam_file, contig) for contig in contigs])
-    total_depth = 0
-    total_positions = 0
-    for depth, positions in results:
-        total_depth += depth
-        total_positions += positions
-    average_depth = total_depth / total_positions if total_positions else 0.0
-    return average_depth
+    with pysam.AlignmentFile(bam_file, 'rb', require_index=True) as bam:
+        reference_length = sum(bam.lengths)
+        contigs = [stat.contig for stat in bam.get_index_statistics() if stat.mapped]
+        # CSI indexes may omit per-contig statistics.
+        if not contigs:
+            contigs = bam.references
+    if not reference_length:
+        return 0.0
 
-#def find_special_reads(bam_file,pref,isize,mapq_filter=0):
-def find_special_reads(bam_file, pref, isize,mapq_filter=0):
-
-    f_out_bam_split = pref + '.split.bam'
-    f_out_bam_discordant = pref+ '.discordant.bam'
-
-    if bam_file.endswith('.bam'):
-        input_bam = pysam.AlignmentFile(bam_file, 'rb')
-    elif bam_file.endswith('.sam'):
-        input_bam = pysam.AlignmentFile(bam_file, 'r')
+    jobs = [(bam_file, contig) for contig in contigs]
+    if num_threads > 1:
+        with Pool(min(num_threads, len(jobs))) as pool:
+            depth = sum(pool.map(calculate_average_depth_for_contig, jobs))
     else:
-        raise ValueError('input must be a SAM or BAM file')
+        depth = sum(map(calculate_average_depth_for_contig, jobs))
+    return depth / reference_length
 
-    out_bam_split = pysam.AlignmentFile(f_out_bam_split, 'wb', template=input_bam)
-    out_bam_discordant = pysam.AlignmentFile(f_out_bam_discordant, 'wb', template=input_bam)
 
-    line_n = 0
-    s_t = time.time()
-
-    for reads_line in input_bam:
-        line_n = line_n + 1
-        if line_n%2000000 == 0:
-            print(line_n)
-            e_t = time.time()
-            print(e_t - s_t)
-            print('memory：%.4f GB' % (psutil.Process(os.getpid()).memory_info().rss / 1024 / 1024 / 1024))
-
-        if (reads_line.reference_name in ['chrM', 'MT']) or (reads_line.next_reference_name in ['chrM', 'MT']):
-            continue
-
-        if mapq_filter:
-            if reads_line.mapq < mapq_filter:
+def find_special_reads(bam_file, prefix, isize, mapq_filter=0):
+    split_path = prefix + '.split.bam'
+    discordant_path = prefix + '.discordant.bam'
+    started = time.time()
+    with pysam.AlignmentFile(bam_file, 'rb') as source, \
+            pysam.AlignmentFile(split_path, 'wb', template=source) as split, \
+            pysam.AlignmentFile(discordant_path, 'wb', template=source) as discordant:
+        for count, read in enumerate(source, 1):
+            if count % 2_000_000 == 0:
+                memory_gb = psutil.Process(os.getpid()).memory_info().rss / 1024**3
+                print(f'BAM alignments processed: {count}, {time.time() - started:.1f} s, '
+                      f'{memory_gb:.4f} GB', flush=True)
+            if read.is_unmapped or not read.cigarstring or read.mapping_quality < mapq_filter:
                 continue
+            if read.reference_name in ('chrM', 'MT') or read.next_reference_name in ('chrM', 'MT'):
+                continue
+            if 'S' in read.cigarstring or 'H' in read.cigarstring:
+                split.write(read)
+            if (read.is_paired and not read.mate_is_unmapped and read.next_reference_id >= 0
+                    and (abs(read.template_length) > isize
+                         or read.next_reference_id != read.reference_id)):
+                discordant.write(read)
+    return split_path, discordant_path
 
-        if reads_line.cigarstring == None:
-            continue
 
-        if ('S' in reads_line.cigarstring) or ('H' in reads_line.cigarstring):
-            out_bam_split.write(reads_line)
-
-
-        if (abs(reads_line.isize) > isize_value) or (reads_line.next_reference_name != reads_line.reference_name):
-            out_bam_discordant.write(reads_line)
-
-    input_bam.close()
-    out_bam_split.close()
-    out_bam_discordant.close()
-
-    return (f_out_bam_split,f_out_bam_discordant)
+def split_breakpoint(reference_start, cigar):
+    # Positions are 0-based boundaries. Only reference-consuming operations
+    # advance the right boundary, regardless of the read's strand.
+    operations = re.findall(r'(\d+)([MIDNSHP=X])', cigar)
+    if not operations:
+        return None
+    if operations[0][1] in 'SH':
+        return reference_start, '-'
+    if operations[-1][1] in 'SH':
+        span = sum(int(length) for length, op in operations if op in 'MDN=X')
+        return reference_start + span, '+'
+    return None
 
 
 def process_split_reads(split_bam):
-    bam = pysam.AlignmentFile(split_bam, 'rb')
+    outfile = str(Path(split_bam).with_suffix('.split_bk'))
+    support = Counter()
+    with pysam.AlignmentFile(split_bam, 'rb') as bam:
+        for read in bam:
+            if read.is_unmapped or not read.cigarstring or not read.has_tag('SA'):
+                continue
+            primary = split_breakpoint(read.reference_start, read.cigarstring)
+            if primary is None:
+                continue
+            # Preserve the first SA alignment used by the original report.
+            sa_chrom, sa_start, _, sa_cigar, *_ = read.get_tag('SA').split(';', 1)[0].split(',')
+            supplementary = split_breakpoint(int(sa_start) - 1, sa_cigar)
+            if supplementary is None:
+                continue
+            endpoints = sorted(((read.reference_name, *primary),
+                                (sa_chrom, *supplementary)))
+            support[tuple(endpoints)] += 1
 
-    outfile = Path(split_bam).with_suffix('').name + '.split_bk'
-    f_out = open(outfile, 'w')
-
-    breakpoint_dir = {}
-
-    s_t = time.time()
-    count1 = 0
-    for split_line in bam:
-
-        count1=count1+1
-        if count1 % 10000 == 0:
-            print(count1)
-            print(time.time()-s_t)
-
-        if split_line.has_tag('SA'):
-
-            if not (('H' in split_line.cigarstring.split('M')[0]) or ('S' in split_line.cigarstring.split('M')[0])):
-                ##20231209 modified----
-                cigar_string = split_line.cigarstring.split('M')[0]
-                matches = re.findall(r'(\d+)([IDM])', cigar_string)
-                sum_insertions = 0
-                sum_deletions = 0
-                sum_matches = 0
-                for length, operation in matches:
-                    length = int(length)
-                    if operation == 'I':
-                        sum_insertions += length
-                    elif operation == 'D':
-                        sum_deletions += length
-                    elif operation == 'M':
-                        sum_matches += length
-                result = sum_matches + sum_deletions -sum_insertions
-                breakpoint_start = split_line.pos + int(result)
-                orient1 = '+'
-            else:
-                breakpoint_start = split_line.pos
-                orient1 = '-'
-
-            sa_info = split_line.get_tag('SA').split(',')
-            sa_chr = sa_info[0]
-            sa_start = sa_info[1]
-#            sa_chain = sa_info[2]
-            sa_cigar = sa_info[3]
-
-
-            sa_cigar_info = sa_cigar.split('M')
-            if not (('H' in sa_cigar_info[0]) or ('S' in sa_cigar_info[0])):
-                cigar_string = sa_cigar_info[0]
-                # Matching operators and lengths with regular expressions
-                matches = re.findall(r'(\d+)([IDM])', cigar_string)
-                # Initialization variables are used to hold the sum of the lengths
-                sum_insertions = 0
-                sum_deletions = 0
-                sum_matches = 0
-                # calculate sum
-                for length, operation in matches:
-                    length = int(length)
-                    if operation == 'I':
-                        sum_insertions += length
-                    elif operation == 'D':
-                        sum_deletions += length
-                    elif operation == 'M':
-                        sum_matches += length
-                result = sum_matches + sum_deletions - sum_insertions
-                breakpoint_end = int(sa_start) + int(result)
-                orient2 = '+'
-            else:
-                breakpoint_end = int(sa_start)
-                orient2 = '-'
-            read1 = split_line.reference_name + '\t' + str(breakpoint_start)+'\t'+orient1
-            read2 = sa_chr + '\t' + str(breakpoint_end) +'\t'+ orient2
-
-            if (split_line.reference_name > sa_chr) or (breakpoint_end <= breakpoint_start):
-       #         breakpoint_info = sa_chr + '\t' + str(breakpoint_end) + '\t' + split_line.reference_name + '\t' + str(breakpoint_start)
-                read1,read2 = read2,read1
-            breakpoint_info = read1 + '\t' + read2
-
-
-            if breakpoint_info in breakpoint_dir:
-                breakpoint_dir[breakpoint_info].append(split_line)
-            else:
-                breakpoint_dir[breakpoint_info] = [split_line]
-
-
-    for key, value in breakpoint_dir.items():
-      #  value_line = ''
-        f_out.write(key + '\t' + str(len(value)) + '\n')
-
-    bam.close()
-    f_out.close()
-
-  #  return (breakpoint_dir)
+    with open(outfile, 'w') as out:
+        for (left, right), count in support.items():
+            out.write('\t'.join(map(str, (*left, *right, count))) + '\n')
+    return outfile
 
 
 class BreakpointObj:
@@ -235,19 +149,13 @@ class BreakpointObj:
             self.support) + '\t' + '\t'.join(self.support_reads)
 #		return(break_line)
 
-def sort_interval_list(interval_list):
-# for element in interval_list:
-#     element.l_pos
-        pass
-
-
 def process_discordant_reads(disc_bam_file,f_long=500):
     if disc_bam_file.endswith('.bam'):
         disc_bam = pysam.AlignmentFile(disc_bam_file, 'rb')
-        disc_outfile = Path(disc_bam_file).with_suffix('').name
+        disc_outfile = str(Path(disc_bam_file).with_suffix(''))
     if disc_bam_file.endswith('.sam'):
         disc_bam = pysam.AlignmentFile(disc_bam_file, 'r')
-        disc_outfile = Path(disc_bam_file).with_suffix('').name
+        disc_outfile = str(Path(disc_bam_file).with_suffix(''))
 
     f_disc_breakpoint = open(disc_outfile+'.disc_bk', 'w')
 
@@ -261,6 +169,8 @@ def process_discordant_reads(disc_bam_file,f_long=500):
         breakpoint_dir[ref] = []
 
     for disc_line in disc_bam:
+        if disc_line.is_unmapped or disc_line.mate_is_unmapped or disc_line.next_reference_id < 0:
+            continue
         count2=count2+1
         if count2 % 10000 == 0:
             print(time.time()-s_t)
@@ -278,7 +188,7 @@ def process_discordant_reads(disc_bam_file,f_long=500):
 
             if disc_line.reference_name in breakpoint_dir.keys():
                 i = 1
-        
+
    #             for index, list_line in enumerate(breakpoint_dir[disc_line.reference_name]):
 
                 for list_line in breakpoint_dir[disc_line.reference_name]:
@@ -286,7 +196,7 @@ def process_discordant_reads(disc_bam_file,f_long=500):
                         list_line.modify(list_line.l_pos.join(temp_list[0]),list_line.r_pos.join(temp_list[1]),temp_list[3],temp_list[4])
                         i = 0
                         break
-     
+
                 if i == 1:
                     breakpoint_dir[disc_line.reference_name].append(disc_bk_line)
 
@@ -333,53 +243,42 @@ def process_discordant_reads(disc_bam_file,f_long=500):
     return (disc_file_name)
 
 
-#test_cnv.process_coverage(f_input_bam)
-if args.mode == 0:
-    split_bam_f,disc_bam_f = find_special_reads(f_input_bam,f_prefix,isize_value,args.maqp)
-    print('find special reads finished')
-    process_split_reads(split_bam_f)
-    print('process split_reads finished')
-    discbk_f = process_discordant_reads(disc_bam_f)
-    print('process_disc_reads_finished')
-    acov = calculate_average_depth(f_input_bam, args.threads)
+def main():
+    args = parse_args()
+    if not Path(args.gtf).is_file():
+        raise SystemExit(f'GTF file does not exist: {args.gtf}')
+    blacklist = cnv.BedBlacklist(args.blacklist) if args.blacklist else None
+    # Fail before creating outputs if the input BAM is missing its index.
+    with pysam.AlignmentFile(args.bam, 'rb', require_index=True) as bam:
+        if blacklist and not blacklist.matches(bam.references):
+            raise SystemExit('No blacklist BED chromosomes match the BAM header')
 
-    bkamplicon_f = cnv.find_amp(f_input_bam, discbk_f,
-                                          interval=extent_interval_size, cov=
-                                          acov).process_coverage()
-    print('amplicon find finished')
-    argv2 = args.name+'.bkline_interval'
-    argv3 = args.name+'.bkline_dif_interval'
-    subprocess.run([sys.executable, os.path.join(sys.path[0], 'atacamp', 'breakpoint_graph.py'), bkamplicon_f, argv2, argv3], check=True)
-    print('bkgraph finished')
+    barcode_bam = args.bam
+    if args.mode == 0:
+        split_bam, discordant_bam = find_special_reads(args.bam, args.name, args.isize, args.mapq)
+        print('Finished extracting split and discordant reads', flush=True)
+        process_split_reads(split_bam)
+        discbk = process_discordant_reads(discordant_bam)
+        pysam.index(discordant_bam)
+        barcode_bam = discordant_bam
+    else:
+        discbk = args.discbk
 
-    subprocess.run(['samtools', 'index', disc_bam_f], check=True)
-    argv_line2 = [sys.executable, os.path.join(sys.path[0], 'atacamp', 'amplicon_graph.py'),
-                  argv3, args.name + '.result', args.lib, args.gtf, str(args.threads)]
-    print(argv_line2)
-    subprocess.run(argv_line2, check=True)
-
-if args.mode == 1:
-    discbk_f = args.discbk
-    s_t = time.time()
-    acov = calculate_average_depth(f_input_bam, args.threads)
-
-    bkamplicon_f = cnv.find_amp(f_input_bam, discbk_f,
-                              interval=extent_interval_size,cov =
-                                          acov).process_coverage()
-    print('amplicon find finished')
-    print(time.time() - s_t)
-    argv2 = args.name + '.bkline_interval'
-    argv3 = args.name + '.bkline_dif_interval'
-    subprocess.run([sys.executable, os.path.join(sys.path[0], 'atacamp', 'breakpoint_graph.py'), bkamplicon_f, argv2, argv3], check=True)
-
-    #20230501 add
-    print('bkgraph finished')
-    suffix = '.disc_bk'
-    disc_bam_f = discbk_f[:-len(suffix)] + '.bam' if discbk_f.endswith(suffix) else discbk_f + '.bam'
-    subprocess.run(['samtools', 'index', disc_bam_f], check=True)
-    argv_line2 = [sys.executable, os.path.join(sys.path[0], 'atacamp', 'amplicon_graph.py'),
-                  argv3, args.name + '.result', args.lib, args.gtf, str(args.threads)]
-    print(argv_line2)
-    subprocess.run(argv_line2, check=True)
+    depth = calculate_average_depth(args.bam, args.threads)
+    print(f'Mean reference depth (including uncovered bases): {depth:.6g}', flush=True)
+    amplicons = cnv.find_amp(args.bam, discbk, interval=args.interval, cov=depth,
+                             blacklist=blacklist).process_coverage()
+    intervals = args.name + '.bkline_interval'
+    graph_intervals = args.name + '.bkline_dif_interval'
+    scripts = Path(__file__).resolve().parent / 'atacamp'
+    subprocess.run([sys.executable, str(scripts / 'breakpoint_graph.py'),
+                    amplicons, intervals, graph_intervals], check=True)
+    command = [sys.executable, str(scripts / 'amplicon_graph.py'), graph_intervals,
+               args.name + '.result', args.lib, args.gtf, str(args.threads)]
+    if args.lib == 'sc':
+        command.extend(['--barcode-bam', barcode_bam])
+    subprocess.run(command, check=True)
 
 
+if __name__ == '__main__':
+    main()

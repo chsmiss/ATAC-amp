@@ -12,3 +12,6 @@ __pycache__/
 
 # Keep the repository's curated example result.
 !examples/*.result
+
+.venv/
+.matplotlib/

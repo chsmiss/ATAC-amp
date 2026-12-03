@@ -1,279 +1,175 @@
-import sys
+import argparse
+import re
+from collections import defaultdict
+
+import matplotlib
 import networkx as nx
-import matplotlib.pyplot as plt
 import pysam
-import interval
-import time
-from multiprocessing import Pool
-import concurrent.futures
+
+matplotlib.use('Agg')
+from matplotlib import pyplot as plt
 
 
-s_t = time.time()
-#Open breakpoint pairs in different areas
-f_dif_bk = open(sys.argv[1],'r')
-f_out = open(sys.argv[2],'w')
-mode = sys.argv[3]
-print('This run is in '+mode+'mode')
-gtf_file = sys.argv[4]
-threads = int(sys.argv[5])
-def annotate():
-    gtf = open(gtf_file, 'r')
-    chromosomes = ["chr" + str(i) for i in range(1, 23)] + ["chrX", "chrY"]
-    gtf_dict = {chromosome: [] for chromosome in chromosomes}
-    for gtf_line in gtf.readlines():
-        gtfs = gtf_line.split('\t')
-        if gtfs[2] == 'transcript':
-            if gtfs[0] in gtf_dict:
-                gtf_dict[gtfs[0]].append({interval.Interval(int(gtfs[3]),
-                                                            int(gtfs[4])):
-                                              gtfs[8].split(';')[-2].split(
-                                                  '\"')[1]})
-    return (gtf_dict)
+def chromosome_key(name):
+    return name[3:] if name.startswith('chr') else name
 
 
-gene_annotation = annotate()
+def read_annotation(path):
+    genes = defaultdict(list)
+    with open(path) as gtf:
+        for line in gtf:
+            if not line.strip() or line.startswith('#'):
+                continue
+            fields = line.rstrip('\r\n').split('\t')
+            if len(fields) < 9 or fields[2] != 'transcript':
+                continue
+            attributes = dict(re.findall(r'(\w+)\s+"([^"]*)"', fields[8]))
+            name = attributes.get('gene_name') or attributes.get('gene_id')
+            if name:
+                genes[chromosome_key(fields[0])].append(
+                    (int(fields[3]) - 1, int(fields[4]), name)
+                )
+    return genes
 
 
-#print(gene_annotation)
+def read_graph(path):
+    graph = nx.Graph()
+    with open(path) as source:
+        for line in source:
+            fields = line.rstrip('\r\n').split('\t')
+            left, right = fields[:2]
+            graph.add_node(left, region=(fields[12], *map(int, (fields[3], fields[4], fields[6]))))
+            graph.add_node(right, region=(fields[14], *map(int, (fields[8], fields[9], fields[11]))))
+            if not graph.has_edge(left, right):
+                graph.add_edge(left, right, reads=[])
+            graph[left][right]['reads'].extend(fields[17::2])
+    return graph
 
 
-def getbarcode(args):
-    srr_l,bam_f = args
-    bam = pysam.AlignmentFile(bam_f, 'rb')
-    cblist = []
-
-    for read in bam:
-        if read.qname in srr_l:
-            if read.has_tag('CB'):
-                cblist.append(read.get_tag('CB'))
-    bam.close()
-    return list(set(cblist))
-
-def split_list(lst, num_parts):
-    # Calculate the length of each sublist
-    n = len(lst)
-    len_part = n // num_parts
- 
-    parts = [lst[i * len_part:(i + 1) * len_part] for i in
-             range(num_parts)]
-
-    if n % num_parts != 0:
-        parts[-1].extend(lst[num_parts * len_part:])
-    return parts
-
-def getbarcode_multiprocess(srr_name,bam_name,f_out,threads):
-    srrs = split_list(srr_name, threads)
-    pool = Pool(threads)
-    #         for srr in srrs:
-    #          results = pool.map(getbarcode,[(srr,bam_name)])
-    results = pool.map(getbarcode, [(srr, bam_name) for srr in srrs])
-    for r_list in results:
-        f_out.write('\t'.join(r_list))
+def collect_barcodes(bam_path, names):
+    barcodes = defaultdict(set)
+    if names:
+        with pysam.AlignmentFile(bam_path, 'rb') as bam:
+            for read in bam.fetch(until_eof=True):
+                if read.query_name in names and read.has_tag('CB'):
+                    barcodes[read.query_name].add(read.get_tag('CB'))
+    return barcodes
 
 
-def dfs(start, curr, path, visited,G_dfs):
-    """
-    Functions for depth-first traversal
-    """
-    visited.add(curr)
-    path.append(curr)
-    for neighbor in G_dfs.neighbors(curr):
-        if neighbor == start and len(path) > 2:
-            path.append(start)
-            yield path.copy() 
-            path.pop()
-        elif neighbor not in visited:
-            yield from dfs(start, neighbor, path, visited,G_dfs)
-    path.pop()
-    visited.remove(curr)
-
-bam_list = []
-
-if sys.argv[3] == 'sc':
-        bam_name = sys.argv[1].strip('.bkline_dif_interval')+'.discordant.bam'
-        #Read the bam file, be indexed, get the cell barcode
-        f_bam = pysam.AlignmentFile(bam_name,'rb')
-        for line_bam in f_bam:
-                bam_list.append(line_bam)
-        f_bam.close()
-
-print('fuction finished')
-print(time.time()-s_t)
-
-seg_list = []
-#The list of breakpoints for the left and right area ids is converted to a tuple, which then exists as a list
-edge_list = []
-#node dictionary, key is region id, value is chromosome number, start/end position and length
-node_dict = {}
-#edge dictionary, key is the left and right region id of the breakpoint pair, value is the reads id supporting the breakpoint pair
-edge_dict = {}
-
-for line in f_dif_bk.readlines():
-        line_list = line.split('\t')
-        seg_list = seg_list+line_list[:2]
-        edge_list.append(tuple(line_list[:2]))
-        node_dict[line_list[0]] = line_list[12] + '\t'+line_list[3] +'\t'+ line_list[4]+'\t'+line_list[6]
-        node_dict[line_list[1]] = line_list[14] + '\t'+line_list[8] +'\t'+ line_list[9]+'\t'+line_list[11]
-        edge_key = str(min(int(line_list[0]),int(line_list[1])))+'\t'+str(max(int(line_list[0]),int(line_list[1])))
-        if edge_key in edge_dict:
-              #  edge_dict[edge_key] = edge_dict[edge_key]  + '\t'.join(line_list[17::2])
-                edge_dict[edge_key] = edge_dict[edge_key] + '\t'+'\t'.join(line_list[17::2])
-        else:
-                edge_dict[edge_key] = '\t'.join(line_list[17::2])
-#print(node_dict)
-#nodes = list(set(seg_list))
-#print(nodes)
-
-print('edge_dict established')
-print(time.time()-s_t)
+def longest_cycle(graph, basis, budget=100_000):
+    """Return a cycle without the closing node, and whether it is proven longest."""
+    best = max(basis, key=len, default=[])
+    blocks = sorted(nx.biconnected_components(graph), key=len, reverse=True)
+    for nodes in blocks:
+        if len(nodes) <= max(2, len(best)):
+            break
+        block = graph.subgraph(nodes)
+        order = {node: i for i, node in enumerate(block)}
+        for start in block:
+            path = [start]
+            visited = {start}
+            stack = [iter(block[start])]
+            while stack:
+                neighbor = next(stack[-1], None)
+                if neighbor is None:
+                    stack.pop()
+                    visited.remove(path.pop())
+                    continue
+                if budget == 0:
+                    return best, False
+                budget -= 1
+                if neighbor == start and len(path) > max(2, len(best)):
+                    best = path.copy()
+                    if len(best) == len(nodes):
+                        return best, True
+                # Each cycle only needs to be explored from its lowest-ranked node.
+                if order[neighbor] > order[start] and neighbor not in visited:
+                    path.append(neighbor)
+                    visited.add(neighbor)
+                    stack.append(iter(block[neighbor]))
+    return best, True
 
 
-amp_gene = {}
-#Annotated amplification regions
-for key in node_dict.keys():
-        amp_gene[key]=[]
-        amp_line = node_dict[key].split('\t')
-        if amp_line[0].startswith('chr'):
-            chr_name = amp_line[0]
-        else:
-            chr_name = 'chr'+amp_line[0]
-        if chr_name in gene_annotation:
-                for gene_line in gene_annotation[chr_name]:
-                        if interval.Interval(int(amp_line[1]),int(amp_line[
-                            2])).overlaps(list(gene_line)[0]):
-                                amp_gene[key].append(str(list(gene_line.values())[0]))
-                amp_list = list(set(amp_gene[key]))
-                amp_gene[key] = ','.join(amp_list)
-
-print('annotate finished')
-print(time.time()-s_t)
-
-#print(amp_gene)
+def draw_graph(graph, path):
+    figure, axes = plt.subplots(figsize=(12, 12))
+    positions = (nx.spring_layout(graph, seed=0) if len(graph) <= 200
+                 else nx.circular_layout(graph))
+    labels = {node: ' '.join(map(str, data['region'][:3]))
+              for node, data in graph.nodes(data=True)}
+    nx.draw(graph, positions, ax=axes, node_size=300)
+    nx.draw_networkx_labels(graph, positions, labels, ax=axes, font_size=5)
+    figure.savefig(path, dpi=150, bbox_inches='tight')
+    plt.close(figure)
 
 
-G=nx.Graph()
-#H = nx.path_graph(len(nodes))
-#G.add_nodes_from(H)
+def write_report(graph_path, output_path, gtf_path, barcode_bam=None):
+    graph = read_graph(graph_path)
+    if not graph:
+        with open(output_path, 'w'):
+            pass
+        print('No graph links between distinct amplified regions. See the coverage filter counts.',
+              flush=True)
+        return
 
-G.add_edges_from(edge_list)
+    genes = read_annotation(gtf_path)
+    barcodes = {}
+    if barcode_bam:
+        names = {name for _, _, reads in graph.edges(data='reads') for name in reads}
+        barcodes = collect_barcodes(barcode_bam, names)
+        print(f'Supporting read names with CB tags: {len(barcodes)}/{len(names)}', flush=True)
 
+    components = []
+    for nodes in nx.connected_components(graph):
+        component = graph.subgraph(nodes)
+        reads = [name for _, _, edge_reads in component.edges(data='reads') for name in edge_reads]
+        components.append((component, reads))
+    components.sort(key=lambda item: len(item[1]), reverse=True)
 
+    with open(output_path, 'w') as output:
+        for number, (component, reads) in enumerate(components, 1):
+            print(f'processing subgraph:{number}', flush=True)
+            nodes = list(component)
+            length = sum(component.nodes[node]['region'][3] for node in nodes)
+            label = f'{output_path}_amplicon interval sets{number}'
+            output.write(f'\n{label}: {",".join(nodes)}\t{len(reads)}\t{length}\n')
+            for node in nodes:
+                chrom, start, end, size = component.nodes[node]['region']
+                names = sorted({name for left, right, name in genes[chromosome_key(chrom)]
+                                if left < end and start < right})
+                output.write(f'{node}\t{chrom}\t{start}\t{end}\t{size}\t{",".join(names)}\n')
 
-#print(nx.is_connected(G))
+            if barcode_bam:
+                cells = sorted({cell for name in reads for cell in barcodes.get(name, ())})
+                output.write('\t'.join(cells) + '\n')
 
-
-
-
-
-def out_edge(subgraph):
-        srr_num = 0
-        srr_id = ''
-        for lien in subgraph.edges():
-                temp = str(min(int(lien[0]), int(lien[1]))) + '\t' + str(max(int(lien[0]), int(lien[1])))
-                srr_id = srr_id+'\t'+edge_dict[temp]
-                srr_num = srr_num + len(edge_dict[temp].split('\t'))
-
-        return (srr_num,srr_id)
-
-
-def node_set(G_e):
-        sum_len = 0
-        for ii in G_e:
-
-                sum_len = sum_len + int(node_dict[ii].split('\t')[-1])
-
-        return (sum_len)
-
-
-
-largest = list(nx.connected_components(G))
-sorted_subgraph = []
-for line1 in largest:
-        sort_i = out_edge(G.subgraph(line1))[0]
-        sorted_subgraph.append([line1,sort_i])
-
-#Amplification regions sorted by number of supported reads
-sorted_subgraph = sorted(sorted_subgraph, key=lambda x:x[1],reverse=True)
-
-
-index_i = 0
-count4 = 0
-for line in sorted_subgraph:
-        count4 = count4 +1
-        print('processing subgraph:'+str(count4))
-        index_c = 0
-        index_i = index_i+1
-        print(line[0],out_edge(G.subgraph(line[0]))[0])
-        info = sys.argv[2]+'_'+'amplicon interval sets'+str(index_i)+': '
-        amp_len = node_set(line[0])
-        f_out.write('\n'+info+','.join(line[0])+'\t'+str(line[1])+'\t'+str(amp_len)+'\n')
-        for line3 in line[0]:
-                f_out.write(line3+'\t'+node_dict[line3]+'\t'+str(amp_gene[line3])+'\n')
+            basis = nx.cycle_basis(component)
+            if basis:
+                cycle, exact = longest_cycle(component, basis)
+                cycle_label = 'max cycle' if exact else 'approximate max cycle'
+                output.write(f'{cycle_label}：{",".join(cycle + cycle[:1])}\n')
+                for index, nodes_in_cycle in enumerate(basis, 1):
+                    output.write(f'cycle {index}: {",".join(nodes_in_cycle)}\n')
+                    for left, right in graph.subgraph(nodes_in_cycle).edges():
+                        output.write(f'{left},{right}\n')
+                draw_graph(component, label.replace(' ', '_') + '.png')
 
 
-        if mode == 'sc':
-                # count5 = 0
-                srr_name = out_edge(G.subgraph(line[0]))[1].split('\t')
-                srrs = split_list(srr_name,threads)
-                pool = Pool(threads)
-                results = pool.map(getbarcode,[(srr, bam_name) for srr in
-                                                srrs])
-                for r_list in results:
-                    f_out.write('\t'.join(r_list))
-
-                f_out.write('\n')
-                print(time.time()-s_t)
-
-        circle = nx.cycle_basis(G.subgraph(line[0]))
-
-        if circle != []:
-
-                max_cycle = []
-
-                for start_node in G.subgraph(line[0]).nodes():
-                        for cycle in dfs(start_node, start_node, [], set(),G.subgraph(line[0])):
-                                if len(cycle) > len(max_cycle):
-                                        max_cycle = cycle
-
-                if len(max_cycle) > 0:
-                        print("max cycle is：", max_cycle)
-                        f_out.write("max cycle："+','.join(max_cycle)+'\n')
+def main():
+    parser = argparse.ArgumentParser(description='Write an amplicon graph report')
+    parser.add_argument('graph')
+    parser.add_argument('output')
+    parser.add_argument('mode', choices=['sc', 'bulk'])
+    parser.add_argument('gtf')
+    parser.add_argument('threads', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--barcode-bam')
+    args = parser.parse_args()
+    barcode_bam = None
+    if args.mode == 'sc':
+        suffix = '.bkline_dif_interval'
+        prefix = args.graph[:-len(suffix)] if args.graph.endswith(suffix) else args.graph
+        barcode_bam = args.barcode_bam or prefix + '.discordant.bam'
+    write_report(args.graph, args.output, args.gtf, barcode_bam)
 
 
-                plt.clf ()
-                plt.rcParams['figure.figsize'] = (500, 500)
-                pos = nx.spring_layout(G.subgraph(line[0]))
-
-                #设置出来的图的节点文字
-                label = {}
-                for line10 in (pos.keys()):
-                        label[line10]=' '.join(node_dict[line10].split('\t')[:-1])
-
-
-                nx.draw(G.subgraph(line[0]),pos,node_size=300)
-                nx.draw_networkx_labels(G.subgraph(line[0]),pos,label, font_size=5, font_color='black')
-         #       plt.gcf().subplots_adjust(left=0.3,top=0.91,bottom = 0.1)
-
-                picture_name = info.strip(': ').replace(' ','_')+'.png'
-                plt.savefig(picture_name,dpi=300,bbox_inches = 'tight')
-                for line4 in circle:
-                        index_c = index_c + 1
-                        f_out.write('cycle '+ str(index_c)+': '+','.join(line4)+'\n')
-                     #   print(circle)
-                        for line5 in G.subgraph(line4).edges():
-                                f_out.write(','.join(line5)+'\n')
-
-# for lien in largest_connected_subgraph.edges():
-#         temp = str(min(int(lien[0]),int(lien[1])))+' '+str(max(int(lien[0]),int(lien[1])))
-#         print(temp)
-#         print(node_dict[lien[0]],node_dict[lien[1]])
-#         #print(edge_dict[temp])
-
-
-#plt.rcParams['figure.figsize']= (6, 4)
-#
-# #nx.draw(G, with_labels=True)
-# #nx.draw(largest_connected_subgraph,pos = nx.random_layout(largest_connected_subgraph),node_color = 'b',edge_color = 'r',with_labels = True,font_size =18,node_size =20)
-#nx.draw(largest_connected_subgraph, with_labels=True)
-# plt.show()
-# plt.savefig('./generated_image.png')
+if __name__ == '__main__':
+    main()
